@@ -50,6 +50,8 @@ final class Tmdb {
           .put("id", r.getInt("id"))
           .put("title", r.optString(kind.equals("movie") ? "title" : "name"))
           .put("year", date.length() >= 4 ? date.substring(0, 4) : "")
+          .put("overview", r.optString("overview"))
+          .put("rating", r.optDouble("vote_average", 0))
           .put("poster", r.isNull("poster_path") ? "" : r.optString("poster_path"))
           .put("backdrop", r.isNull("backdrop_path") ? "" : r.optString("backdrop_path")));
     }
@@ -65,6 +67,19 @@ final class Tmdb {
     if (a.length() == 0) a = search(key, second, n.title, 0);
     return a.length() == 0 ? null : a.getJSONObject(0);
   }
+
+  // ---- Show and season details, kept on the box
+
+  static JSONObject cached(Context c, String path) {
+    try { return new JSONObject(c.getSharedPreferences("tmdbcache", 0).getString(path, "")); } catch (Exception e) { return null; }
+  }
+
+  /** "tv/123" or "tv/123/season/1". */
+  static void fetch(Context c, String path) throws Exception {
+    c.getSharedPreferences("tmdbcache", 0).edit().putString(path, get(key(c), api(path)).toString()).apply();
+  }
+
+  static void forget(Context c) { c.getSharedPreferences("tmdbcache", 0).edit().clear().apply(); }
 
   // ---- Pictures: saved on the box, so each is downloaded once
 

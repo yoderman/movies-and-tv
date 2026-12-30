@@ -6,6 +6,10 @@ import android.app.PictureInPictureParams;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
+import android.app.AlertDialog;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.media.MediaMetadata;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
@@ -45,6 +49,14 @@ public class PlayerActivity extends Activity {
   private boolean active;
   private int generation;
   private MediaSession session;
+  private Loading loading;
+  private View spinner;
+  private AlertDialog warning;
+  private boolean started, withoutVpn, asking;
+  private final ConnectivityManager.NetworkCallback network = new ConnectivityManager.NetworkCallback() {
+    @Override public void onCapabilitiesChanged(Network n, NetworkCapabilities c) { Engine.UI.post(PlayerActivity.this::checkVpn); }
+    @Override public void onLost(Network n) { Engine.UI.postDelayed(PlayerActivity.this::checkVpn, 500); }
+  };
 
   private final Runnable tick = new Runnable() {
     int count;
@@ -52,14 +64,13 @@ public class PlayerActivity extends Activity {
       if (player == null) return;
       boolean show = !isInPictureInPictureMode()
           && (player.getPlaybackState() != Player.STATE_READY || view.isControllerFullyVisible());
-      stats.setVisibility(show ? View.VISIBLE : View.GONE);
+      stats.setVisibility(show && started ? View.VISIBLE : View.GONE);
       if (++count % 5 == 0) save();
       Engine.IO.execute(() -> {
         try {
           JSONObject s = Engine.get(hash);
-          String line = String.format(Locale.US, "%.1f MB/s  •  %d of %d peers",
-              s.optDouble("download_speed", 0) / 1048576, s.optInt("active_peers"), s.optInt("total_peers"));
-          Engine.UI.post(() -> stats.setText(line));
+          String line = Loading.peers(s);
+          Engine.UI.post(() -> { stats.setText(line); if (!started) loading.status("Buffering…  " + line); });
         } catch (Exception ignored) { }
       });
       Engine.UI.postDelayed(this, 1000);
@@ -75,7 +86,10 @@ public class PlayerActivity extends Activity {
     root.setBackgroundColor(Color.BLACK);
     view = new PlayerView(this);
     view.setShowSubtitleButton(true);
-    view.setShowBuffering(PlayerView.SHOW_BUFFERING_ALWAYS);
+    view.setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER);
+    // The controls only come up when a button is pressed, and go at once.
+    view.setControllerAutoShow(false);
+    view.setControllerAnimationEnabled(false);
     view.setShowNextButton(false);
     view.setShowPreviousButton(false);
     root.addView(view);
@@ -88,13 +102,21 @@ public class PlayerActivity extends Activity {
     FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
     lp.setMargins(40, 40, 40, 40);
     root.addView(stats, lp);
+    spinner = new Ui.Spinner(this);
+    spinner.setVisibility(View.GONE);
+    root.addView(spinner, new FrameLayout.LayoutParams(Ui.dp(this, 92), Ui.dp(this, 92), Gravity.CENTER));
+    loading = new Loading(this);
+    loading.setBackgroundColor(Color.BLACK);
+    root.addView(loading);
     setContentView(root);
+    withoutVpn = getIntent().getBooleanExtra("withoutVpn", false);
   }
 
   @Override protected void onStart() {
     super.onStart();
     Engine.shown();
     active = true;
+    getSystemService(ConnectivityManager.class).registerDefaultNetworkCallback(network);
     load();
   }
 
@@ -109,11 +131,37 @@ public class PlayerActivity extends Activity {
     if (!hash.equals(nextHash)) Engine.drop(hash);
     hash = nextHash;
     file = nextFile;
-    stats.setText("Connecting…");
+    withoutVpn = i.getBooleanExtra("withoutVpn", withoutVpn);
     if (active) load();
   }
 
+  /** Stops and asks if the VPN is off and the person hasn't already said to carry on. */
+  private boolean checkVpn() {
+    if (!active || withoutVpn || !Ui.warnWithoutVpn(this) || Ui.vpnOn(this)) return true;
+    if (asking) return false;
+    asking = true;
+    if (player != null) player.pause();
+    if (isInPictureInPictureMode()) { finish(); return false; }
+    warning = new AlertDialog.Builder(this).setTitle("Your VPN is off")
+        .setMessage("Other people sharing this torrent will be able to see your address.")
+        .setCancelable(false)
+        .setPositiveButton("Stop playing", (d, w) -> finish())
+        .setNeutralButton("Continue anyway", (d, w) -> {
+          withoutVpn = true;
+          asking = false;
+          if (player != null) player.play(); else load();
+        }).show();
+    return false;
+  }
+
   private void load() {
+    started = false;
+    JSONObject item = History.get(this, hash);
+    JSONObject meta = item.optJSONObject("meta");
+    loading.show(meta == null ? item.optString("title") : meta.optString("title"),
+        meta == null ? "" : meta.optString("backdrop"));
+    loading.status("Connecting…");
+    if (!checkVpn()) return;
     String wanted = hash;
     int mine = ++generation;
     Engine.IO.execute(() -> {
@@ -159,8 +207,19 @@ public class PlayerActivity extends Activity {
         .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true);
     startSession(path);
     player.addListener(new Player.Listener() {
-      @Override public void onEvents(Player p, Player.Events events) { tellSession(); }
+      @Override public void onEvents(Player p, Player.Events events) {
+        tellSession();
+        spinner.setVisibility(started && p.getPlaybackState() == Player.STATE_BUFFERING ? View.VISIBLE : View.GONE);
+      }
+      @Override public void onRenderedFirstFrame() {
+        if (started) return;
+        started = true;
+        loading.setVisibility(View.GONE);
+        stats.setVisibility(View.GONE);
+        view.hideController();
+      }
       @Override public void onPlayWhenReadyChanged(boolean play, int why) {
+        if (play) view.hideController();
         // Another app took over the sound while we were in the corner: get out of its way.
         if (!play && why == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS && isInPictureInPictureMode()) finish();
       }
@@ -177,9 +236,10 @@ public class PlayerActivity extends Activity {
     view.setPlayer(player);
     player.setMediaItem(new MediaItem.Builder().setUri(Engine.streamUrl(hash, file, path)).setSubtitleConfigurations(subs).build());
     JSONObject item = History.get(this, hash);
-    JSONObject at = item.optJSONObject("positions");
-    long pos = at == null ? 0 : at.optLong(String.valueOf(file));
-    if (pos > 30000) player.seekTo(pos);
+    long[] left = Library.progress(item, file);
+    JSONObject old = item.optJSONObject("positions");
+    if (left[0] == 0 && old != null) left[0] = old.optLong(String.valueOf(file));
+    if (left[0] > 30000 && (left[1] == 0 || left[0] < left[1] * 0.93)) player.seekTo(left[0]);
     player.prepare();
     player.play();
     view.requestFocus();
@@ -249,6 +309,10 @@ public class PlayerActivity extends Activity {
   }
 
   private void close() {
+    asking = false;
+    if (warning != null) warning.dismiss();
+    warning = null;
+    spinner.setVisibility(View.GONE);
     generation++;
     save();
     Engine.UI.removeCallbacks(tick);
@@ -266,17 +330,18 @@ public class PlayerActivity extends Activity {
   }
 
   private void save() {
-    if (player == null) return;
+    if (player == null || !started) return;
     long pos = player.getCurrentPosition(), dur = player.getDuration();
     if (dur == C.TIME_UNSET || dur <= 0) return;
     try {
       JSONObject item = History.get(this, hash);
       if (!item.has("hash")) return;
-      JSONObject at = item.optJSONObject("positions");
-      if (at == null) at = new JSONObject();
-      at.put(String.valueOf(file), pos > dur * 0.95 ? 0 : pos);
-      item.put("positions", at).put("file", file).put("position", pos).put("duration", dur)
-          .put("updated", System.currentTimeMillis());
+      JSONObject all = item.optJSONObject("progress");
+      if (all == null) all = new JSONObject();
+      all.put(String.valueOf(file), new JSONArray().put(pos).put(dur));
+      long now = System.currentTimeMillis();
+      item.put("progress", all).put("file", file).put("position", pos).put("duration", dur)
+          .put("updated", now).put("played", now);
       History.put(this, hash, item);
     } catch (Exception ignored) { }
   }
@@ -298,6 +363,7 @@ public class PlayerActivity extends Activity {
   @Override protected void onStop() {
     super.onStop();
     active = false;
+    getSystemService(ConnectivityManager.class).unregisterNetworkCallback(network);
     close();
     Engine.drop(hash);
     Engine.hidden();

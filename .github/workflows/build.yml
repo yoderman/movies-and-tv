@@ -36,6 +36,6 @@ jobs:
         run: |
           cp app/build/outputs/apk/release/app-release.apk TorrentTV.apk
           gh release create "v$GITHUB_RUN_NUMBER" TorrentTV.apk --latest --target "$GITHUB_SHA" \
-            --title "Torrent TV $GITHUB_RUN_NUMBER" --notes "Includes TorrServer MatriX.153 (GPL-3.0): https://github.com/YouROK/TorrServer"
+            --title "Movies & TV $GITHUB_RUN_NUMBER" --notes "Includes TorrServer MatriX.153 (GPL-3.0): https://github.com/YouROK/TorrServer"
       - if: env.HAS_KEY != 'true'
         run: echo "::warning::Built, but nothing published. Add the SIGNING_KEY and SIGNING_PASSWORD secrets."

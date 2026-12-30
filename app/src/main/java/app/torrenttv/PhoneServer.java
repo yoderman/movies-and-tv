@@ -100,15 +100,15 @@ final class PhoneServer {
   }
 
   private static final String KEY_PAGE = "<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
-      + "<title>Torrent TV</title><style>body{font:18px sans-serif;margin:24px;max-width:520px}"
+      + "<title>Movies & TV</title><style>body{font:18px sans-serif;margin:24px;max-width:520px}"
       + "input,button{font:inherit;width:100%;box-sizing:border-box;margin:8px 0;padding:12px}</style>"
       + "<h2>TMDB API key</h2><form method=post><input type=password name=link autocomplete=off placeholder='Paste your API key'>"
       + "<button>Send to TV</button></form>";
 
   private static final String PAGE = "<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
-      + "<title>Torrent TV</title><style>body{font:18px sans-serif;margin:24px;max-width:520px}"
+      + "<title>Movies & TV</title><style>body{font:18px sans-serif;margin:24px;max-width:520px}"
       + "textarea,input,button{font:inherit;width:100%;box-sizing:border-box;margin:8px 0}button{padding:14px}</style>"
-      + "<h2>Send to Torrent TV</h2><form method=post id=f><textarea name=link rows=5 placeholder='magnet: or .torrent link'></textarea>"
+      + "<h2>Send to Movies & TV</h2><form method=post id=f><textarea name=link rows=5 placeholder='magnet: or .torrent link'></textarea>"
       + "<p>or choose a .torrent file<input type=file id=p accept='.torrent,application/x-bittorrent'></p>"
       + "<input type=hidden name=file id=d><button>Send to TV</button></form><script>"
       + "p.onchange=function(){var r=new FileReader();r.onload=function(){d.value=r.result.split(',')[1]};"

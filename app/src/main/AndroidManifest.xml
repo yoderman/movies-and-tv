@@ -4,9 +4,10 @@
   <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
   <uses-feature android:name="android.software.leanback" android:required="false"/>
   <uses-feature android:name="android.hardware.touchscreen" android:required="false"/>
-  <application android:label="Torrent TV" android:icon="@drawable/icon" android:banner="@drawable/banner"
+  <queries><package android:name="ch.protonvpn.android"/></queries>
+  <application android:label="Movies &amp; TV" android:icon="@drawable/icon" android:banner="@drawable/banner"
       android:usesCleartextTraffic="true" android:allowBackup="false"
-      android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+      android:theme="@style/App">
     <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask" android:screenOrientation="landscape"
         android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|smallestScreenSize|screenLayout">
       <intent-filter>

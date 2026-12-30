@@ -1,4 +1,4 @@
-# Torrent TV
+# Movies & TV
 
 An Android TV app that streams torrents from a magnet link, a `.torrent` URL or a `.torrent` file.
 It uses [TorrServer](https://github.com/YouROK/TorrServer) (MatriX.153) as its torrent engine and

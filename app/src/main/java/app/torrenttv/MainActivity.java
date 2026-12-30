@@ -2,181 +2,660 @@ package app.torrenttv;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.graphics.Color;
-import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.StateListDrawable;
-import android.text.TextUtils;
+import android.graphics.drawable.ColorDrawable;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Bundle;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.widget.*;
 import java.io.*;
 import java.util.ArrayList;
 import java.util.HashSet;
-import java.util.Set;
 import java.util.List;
+import java.util.Set;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 public class MainActivity extends Activity {
-  private static final String SAMPLE = "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel"
-      + "&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce&tr=udp%3A%2F%2Fopen.demonii.com%3A1337%2Fannounce"
-      + "&ws=https%3A%2F%2Fwebtorrent.io%2Ftorrents%2F&xs=https%3A%2F%2Fwebtorrent.io%2Ftorrents%2Fsintel.torrent";
+  private static final int HOME = 0, SETTINGS = 1, SHOW = 2, PHONE = 3;
 
+  private int screen = HOME, season = -2, job;
+  private String showKey;
+  private FrameLayout root;
+  private LinearLayout page;
+  private Loading loading;
+  private TextView vpn;
   private ScrollView scroll;
-  private LinearLayout rows;
-  private Button first;
+  private View firstFocus;
+  private Object beforeLoading;
+  private PhoneServer phone;
   private final Set<String> looking = new HashSet<>();
   private boolean badKeyShown;
-  private PhoneServer phone;
-  private AlertDialog phoneDialog, progress;
-  private int job;
+  // Set while adding a link from a show's page, so the new torrent joins that show.
+  private JSONObject pendingMeta;
+  private int[] pendingEpisode;
+
+  private final ConnectivityManager.NetworkCallback network = new ConnectivityManager.NetworkCallback() {
+    @Override public void onCapabilitiesChanged(Network n, NetworkCapabilities c) { Engine.UI.post(MainActivity.this::showVpn); }
+    @Override public void onLost(Network n) { Engine.UI.post(MainActivity.this::showVpn); }
+  };
 
   @Override public void onCreate(Bundle state) {
     super.onCreate(state);
-    LinearLayout root = new LinearLayout(this);
-    root.setOrientation(LinearLayout.VERTICAL);
-    root.setBackgroundColor(Color.rgb(16, 18, 26));
-    root.setPadding(dp(36), dp(20), dp(36), dp(12));
-    LinearLayout bar = new LinearLayout(this);
-    bar.setGravity(Gravity.CENTER_VERTICAL);
-    TextView name = text("Torrent TV", 20, Color.WHITE);
-    name.setPadding(0, 0, dp(16), 0);
-    bar.addView(name);
-    first = button(bar, "Add from phone", v -> showPhone(false));
-    button(bar, "Add link", v -> askLink());
-    button(bar, "Open file", v -> pickFile());
-    button(bar, "Test video", v -> open(SAMPLE, null));
-    button(bar, "Artwork key", v -> keyMenu());
-    button(bar, "Clear", v -> confirmClear());
-    root.addView(bar);
-    scroll = new ScrollView(this);
-    scroll.setVerticalScrollBarEnabled(false);
-    rows = new LinearLayout(this);
-    rows.setOrientation(LinearLayout.VERTICAL);
-    scroll.addView(rows);
-    root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
-    root.addView(text("Hold OK on a poster to fix its match or remove it.  •  This product uses the TMDB API "
-        + "but is not endorsed or certified by TMDB.", 11, Color.GRAY));
+    root = new FrameLayout(this);
+    root.setBackground(Ui.page());
+    page = new LinearLayout(this);
+    page.setOrientation(LinearLayout.VERTICAL);
+    root.addView(page);
+    loading = new Loading(this);
+    loading.setBackground(Ui.page());
+    loading.setVisibility(View.GONE);
+    loading.setClickable(true);
+    loading.setFocusable(true);
+    root.addView(loading);
     setContentView(root);
-    first.requestFocus();
+    render();
     if (state == null) handle(getIntent());
   }
 
   @Override protected void onNewIntent(Intent i) { super.onNewIntent(i); handle(i); }
 
-  @Override protected void onStart() { super.onStart(); Engine.shown(); refresh(); }
+  @Override protected void onStart() {
+    super.onStart();
+    Engine.shown();
+    getSystemService(ConnectivityManager.class).registerDefaultNetworkCallback(network);
+    render();
+  }
 
-  @Override protected void onStop() { super.onStop(); closePhone(); Engine.hidden(); }
+  @Override protected void onStop() {
+    super.onStop();
+    getSystemService(ConnectivityManager.class).unregisterNetworkCallback(network);
+    if (screen == PHONE) go(pendingMeta != null ? SHOW : HOME);
+    Engine.hidden();
+  }
 
   @Override public void onBackPressed() {
-    if (rows.hasFocus()) { scroll.scrollTo(0, 0); first.requestFocus(); } else super.onBackPressed();
+    if (loading.getVisibility() == View.VISIBLE) { cancelLoading(); return; }
+    if (screen == PHONE) go(pendingMeta != null ? SHOW : HOME);
+    else if (screen != HOME) go(HOME);
+    else if (scroll != null && scroll.getScrollY() > 0) { scroll.scrollTo(0, 0); firstFocus.requestFocus(); }
+    else super.onBackPressed();
   }
 
   private void handle(Intent i) {
     Uri u = i == null ? null : i.getData();
     if (u == null || !Intent.ACTION_VIEW.equals(i.getAction())) return;
-    closePhone();
+    pendingMeta = null;
+    pendingEpisode = null;
+    go(HOME);
     if ("magnet".equals(u.getScheme())) open(u.toString(), null); else readFile(u);
   }
 
-  // ---- Poster rows
+  // ---- Screens
 
-  private void refresh() {
-    View focused = rows.findFocus();
+  private void go(int next) {
+    if (screen == PHONE && phone != null) { phone.close(); phone = null; }
+    screen = next;
+    page.removeAllViews();
+    render();
+  }
+
+  /** Rebuilds the current screen, keeping the focus where it was. */
+  private void render() {
+    if (screen == PHONE && page.getChildCount() > 0) return;
+    View focused = page.findFocus();
     Object keep = focused == null ? null : focused.getTag();
-    rows.removeAllViews();
-    List<JSONObject> all = History.all(this), going = new ArrayList<>();
-    for (JSONObject o : all) if (o.optLong("position") > 0) going.add(o);
-    addRow("Continue watching", going, true, keep);
-    addRow("Your library", all, false, keep);
-    if (all.isEmpty()) {
-      TextView none = text("Nothing here yet. Add a magnet link or a .torrent file.", 16, Color.LTGRAY);
-      none.setPadding(0, dp(24), 0, 0);
+    int scrolled = scroll == null ? 0 : scroll.getScrollY();
+    page.removeAllViews();
+    scroll = null;
+    firstFocus = null;
+    if (screen == SETTINGS) settings();
+    else if (screen == SHOW) show();
+    else if (screen == PHONE) phoneScreen();
+    else home();
+    View back = keep == null ? null : page.findViewWithTag(keep);
+    if (back != null) {
+      if (scroll != null) { ScrollView s = scroll; s.post(() -> s.scrollTo(0, scrolled)); }
+      back.requestFocus();
+    } else if (firstFocus != null) firstFocus.requestFocus();
+  }
+
+  private View line(int width, int height) {
+    View v = new View(this);
+    v.setBackgroundColor(Ui.LINE);
+    v.setLayoutParams(new LinearLayout.LayoutParams(width, height));
+    return v;
+  }
+
+  private int dp(float v) { return Ui.dp(this, v); }
+
+  private ImageView icon(LinearLayout bar, int res, String name, View.OnClickListener click) {
+    ImageView i = new ImageView(this);
+    i.setImageResource(res);
+    i.setScaleType(ImageView.ScaleType.CENTER);
+    i.setBackground(Ui.focusable(this, 0, 0));
+    i.setContentDescription(name);
+    i.setTag(name);
+    i.setFocusable(true);
+    i.setOnClickListener(click);
+    bar.addView(i, new LinearLayout.LayoutParams(dp(54), -1));
+    return i;
+  }
+
+  private TextClock clock(String format, float size, int color) {
+    TextClock t = new TextClock(this);
+    t.setFormat12Hour(format);
+    t.setFormat24Hour(format);
+    t.setTextSize(size);
+    t.setTextColor(color);
+    t.setGravity(Gravity.CENTER);
+    t.setIncludeFontPadding(false);
+    return t;
+  }
+
+  /** The launcher's top bar. On other screens a back button and name replace Add. */
+  private void topBar(String name) {
+    LinearLayout bar = new LinearLayout(this);
+    bar.setBackground(new android.graphics.drawable.GradientDrawable(
+        android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM, new int[] {0xff524474, 0xff453862}));
+    bar.setGravity(Gravity.CENTER_VERTICAL);
+    LinearLayout date = new LinearLayout(this);
+    date.setOrientation(LinearLayout.VERTICAL);
+    date.setGravity(Gravity.CENTER);
+    android.graphics.drawable.GradientDrawable frame = Ui.box(this, 0, 5);
+    frame.setStroke(dp(1), 0x40ffffff);
+    date.setBackground(frame);
+    date.addView(clock("EEE", 10, Ui.ACCENT));
+    date.addView(clock("d", 17, Ui.INK));
+    LinearLayout.LayoutParams d = new LinearLayout.LayoutParams(dp(38), dp(38));
+    d.setMargins(dp(14), 0, dp(11), 0);
+    bar.addView(date, d);
+    TextClock time = clock("h:mm", 30, Ui.INK);
+    time.setTypeface(android.graphics.Typeface.create("sans-serif-condensed", android.graphics.Typeface.BOLD));
+    bar.addView(time);
+    TextClock half = clock("a", 13, Ui.DIM);
+    half.setPadding(dp(4), dp(8), dp(14), 0);
+    bar.addView(half);
+    bar.addView(line(dp(1), -1));
+    if (name == null) {
+      LinearLayout add = new LinearLayout(this);
+      add.setGravity(Gravity.CENTER);
+      add.setBackground(Ui.focusable(this, 0, 0));
+      add.setFocusable(true);
+      add.setTag("add");
+      ImageView plus = new ImageView(this);
+      plus.setImageResource(R.drawable.ic_plus);
+      add.addView(plus);
+      TextView word = Ui.text(this, "Add", 14, Ui.INK, true);
+      word.setPadding(dp(6), 0, 0, 0);
+      add.addView(word);
+      add.setOnClickListener(v -> addMenu());
+      bar.addView(add, new LinearLayout.LayoutParams(dp(96), -1));
+      bar.addView(line(dp(1), -1));
+      firstFocus = add;
+    } else {
+      firstFocus = icon(bar, R.drawable.ic_back, "Back", v -> onBackPressed());
+      bar.addView(line(dp(1), -1));
+      TextView t = Ui.text(this, name, 17, Ui.INK, true);
+      t.setPadding(dp(16), 0, 0, 0);
+      t.setSingleLine(true);
+      t.setEllipsize(TextUtils.TruncateAt.END);
+      bar.addView(t);
+    }
+    bar.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
+    bar.addView(line(dp(1), -1));
+    FrameLayout badge = new FrameLayout(this);
+    badge.setBackground(Ui.focusable(this, 0, 0));
+    badge.setFocusable(true);
+    badge.setTag("vpn");
+    badge.setContentDescription("VPN");
+    badge.setOnClickListener(v -> Ui.openVpn(this));
+    vpn = Ui.text(this, "VPN", 11, Ui.DARK, true);
+    vpn.setPadding(dp(7), dp(3), dp(7), dp(3));
+    badge.addView(vpn, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+    bar.addView(badge, new LinearLayout.LayoutParams(dp(54), -1));
+    showVpn();
+    bar.addView(line(dp(1), -1));
+    icon(bar, R.drawable.ic_wifi, "Wi-Fi", v -> {
+      try { startActivity(new Intent(android.provider.Settings.ACTION_WIFI_SETTINGS)); } catch (ActivityNotFoundException ignored) { }
+    });
+    bar.addView(line(dp(1), -1));
+    icon(bar, R.drawable.ic_settings, "Settings", v -> { if (screen != SETTINGS) go(SETTINGS); });
+    page.addView(bar, new LinearLayout.LayoutParams(-1, dp(54)));
+    page.addView(line(-1, dp(1)));
+  }
+
+  private void showVpn() {
+    if (vpn == null) return;
+    boolean on = Ui.vpnOn(this);
+    android.graphics.drawable.GradientDrawable b = Ui.box(this, on ? Ui.ACCENT : 0, 5);
+    if (!on) b.setStroke(dp(1), Ui.DIM);
+    vpn.setBackground(b);
+    vpn.setTextColor(on ? Ui.DARK : Ui.DIM);
+    vpn.setText(on ? "VPN" : "VPN off");
+  }
+
+  // ---- Home
+
+  private void home() {
+    topBar(null);
+    scroll = new ScrollView(this);
+    scroll.setVerticalScrollBarEnabled(false);
+    LinearLayout rows = new LinearLayout(this);
+    rows.setOrientation(LinearLayout.VERTICAL);
+    scroll.addView(rows);
+    page.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+
+    List<Library.Title> titles = Library.group(History.all(this));
+    List<Library.Title> going = new ArrayList<>(), shows = new ArrayList<>(), movies = new ArrayList<>();
+    for (Library.Title t : titles) {
+      (t.tv ? shows : movies).add(t);
+      if (Library.next(t) != null) going.add(t);
+    }
+    going.sort((a, b) -> Long.compare(Library.lastPlayed(b), Library.lastPlayed(a)));
+    addRow(rows, "Continue watching", going, true);
+    addRow(rows, "TV shows", shows, false);
+    addRow(rows, "Movies", movies, false);
+    if (titles.isEmpty()) {
+      TextView none = Ui.text(this, "Nothing here yet. Choose Add to send a link or a .torrent file.", 16, Ui.DIM, false);
+      none.setPadding(dp(14), dp(28), 0, 0);
       rows.addView(none);
     }
-    if (keep != null && rows.findFocus() == null) first.requestFocus();
-    lookUp(all);
+    lookUp();
   }
 
-  private void addRow(String label, List<JSONObject> items, boolean wide, Object keep) {
-    if (items.isEmpty()) return;
-    TextView t = text(label, 15, Color.WHITE);
-    t.setPadding(dp(6), dp(12), 0, dp(2));
-    rows.addView(t);
+  private void addRow(LinearLayout rows, String label, List<Library.Title> titles, boolean wide) {
+    if (titles.isEmpty()) return;
+    TextView head = Ui.text(this, label, 12, Ui.ACCENT, true);
+    head.setPadding(dp(12), dp(6), 0, 0);
+    rows.addView(head);
     HorizontalScrollView across = new HorizontalScrollView(this);
     across.setHorizontalScrollBarEnabled(false);
-    LinearLayout line = new LinearLayout(this);
-    line.setPadding(dp(3), dp(3), dp(3), dp(3));
-    across.addView(line);
+    LinearLayout row = new LinearLayout(this);
+    row.setPadding(dp(9), dp(3), dp(9), dp(6));
+    across.addView(row);
     rows.addView(across);
-    for (JSONObject o : items) {
-      View card = card(o, wide);
-      card.setTag((wide ? "w" : "p") + o.optString("hash"));
-      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(wide ? 190 : 104), dp(wide ? 108 : 156));
-      lp.setMargins(dp(3), dp(3), dp(9), dp(3));
-      line.addView(card, lp);
-      if (card.getTag().equals(keep)) card.requestFocus();
+    rows.addView(line(-1, dp(1)));
+    for (Library.Title t : titles) {
+      View card = wide ? wideCard(t) : poster(t);
+      card.setTag((wide ? "w:" : "p:") + t.key);
+      card.setOnLongClickListener(v -> { titleMenu(t); return true; });
+      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(wide ? 196 : 92), dp(wide ? 128 : 128));
+      lp.setMargins(dp(3), 0, dp(8), 0);
+      row.addView(card, lp);
     }
   }
 
-  private View card(JSONObject o, boolean wide) {
-    JSONObject meta = o.optJSONObject("meta");
-    FrameLayout card = new FrameLayout(this);
-    card.setFocusable(true);
-    card.setClickable(true);
-    card.setBackgroundColor(Color.rgb(40, 46, 70));
-    card.setPadding(dp(2), dp(2), dp(2), dp(2));
-    String title = meta == null ? o.optString("title", "Untitled") : meta.optString("title");
-    String art = meta == null ? "" : meta.optString(wide ? "backdrop" : "poster");
-    TextView words = text(title, 13, Color.WHITE);
-    words.setGravity(Gravity.BOTTOM);
+  private FrameLayout picture(String name, String art, boolean wide, int percent) {
+    FrameLayout f = new FrameLayout(this);
+    f.setBackground(Ui.box(this, 0xff4a3b6b, 6));
+    f.setClipToOutline(true);
+    TextView words = Ui.text(this, name, 13, Ui.INK, true);
+    words.setGravity(Gravity.CENTER);
+    words.setPadding(dp(6), dp(6), dp(6), dp(6));
     words.setMaxLines(4);
     words.setEllipsize(TextUtils.TruncateAt.END);
-    words.setPadding(dp(7), dp(7), dp(7), dp(10));
+    f.addView(words, new FrameLayout.LayoutParams(-1, -1));
     ImageView image = new ImageView(this);
     image.setScaleType(ImageView.ScaleType.CENTER_CROP);
-    if (art.isEmpty()) card.addView(words);
-    card.addView(image, new FrameLayout.LayoutParams(-1, -1));
-    if (!art.isEmpty()) {
-      Tmdb.show(image, art, wide ? "w780" : "w342");
-      // Backdrops carry no name, so the wide cards say which title they are.
-      if (wide) {
-        words.setShadowLayer(6, 0, 1, Color.BLACK);
-        words.setMaxLines(1);
-        card.addView(words);
+    f.addView(image, new FrameLayout.LayoutParams(-1, -1));
+    Tmdb.show(image, art, wide ? "w780" : "w342");
+    if (percent > 0) f.addView(bar(percent), at(-1, 3, Gravity.BOTTOM, 7));
+    return f;
+  }
+
+  private FrameLayout.LayoutParams at(int width, int height, int gravity, int margin) {
+    FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(width < 0 ? width : dp(width), dp(height), gravity);
+    lp.setMargins(dp(margin), dp(margin), dp(margin), dp(margin));
+    return lp;
+  }
+
+  private View bar(int percent) {
+    LinearLayout track = new LinearLayout(this);
+    track.setBackgroundColor(0x99000000);
+    View done = new View(this);
+    done.setBackgroundColor(Ui.ACCENT);
+    track.addView(done, new LinearLayout.LayoutParams(0, -1, percent));
+    track.addView(new View(this), new LinearLayout.LayoutParams(0, -1, 100 - percent));
+    return track;
+  }
+
+  private View wideCard(Library.Title t) {
+    Library.Episode e = Library.next(t);
+    LinearLayout card = new LinearLayout(this);
+    card.setOrientation(LinearLayout.VERTICAL);
+    card.setBackground(Ui.box(this, 0x38000000, 7));
+    card.setForeground(Ui.ring(this));
+    card.setFocusable(true);
+    String art = t.art(true);
+    card.addView(picture(art.isEmpty() ? t.name() : "", art, true, e.percent()), new LinearLayout.LayoutParams(-1, dp(100)));
+    String caption = t.name();
+    if (t.tv && !e.code().isEmpty()) {
+      String episode = episodeName(t, e);
+      caption = e.code() + " · " + (episode.isEmpty() ? t.name() : episode);
+    }
+    TextView c = Ui.text(this, caption, 12, Ui.INK, true);
+    c.setSingleLine(true);
+    c.setEllipsize(TextUtils.TruncateAt.END);
+    c.setPadding(dp(9), dp(5), dp(9), 0);
+    card.addView(c);
+    card.setContentDescription(t.name() + " " + caption);
+    card.setOnClickListener(v -> play(t, e));
+    return card;
+  }
+
+  private View poster(Library.Title t) {
+    Library.Episode next = t.tv ? null : Library.next(t);
+    FrameLayout card = picture(t.name(), t.art(false), false, next == null ? 0 : next.percent());
+    card.setForeground(Ui.ring(this));
+    card.setFocusable(true);
+    card.setContentDescription(t.name());
+    if (t.tv) {
+      int n = Library.episodes(t).size();
+      TextView badge = Ui.text(this, n + (n == 1 ? " ep" : " eps"), 10, Ui.DARK, true);
+      badge.setBackground(Ui.box(this, Ui.ACCENT, 4));
+      badge.setPadding(dp(5), dp(1), dp(5), dp(1));
+      FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
+      lp.setMargins(0, dp(5), dp(5), 0);
+      card.addView(badge, lp);
+    }
+    card.setOnClickListener(v -> {
+      if (t.tv) { showKey = t.key; season = -2; go(SHOW); return; }
+      clearPending();
+      resume(t.items.get(0).optString("hash"), next == null ? -1 : next.file);
+    });
+    return card;
+  }
+
+  private void play(Library.Title t, Library.Episode e) {
+    clearPending();
+    resume(e.hash, e.file);
+  }
+
+  private void clearPending() { pendingMeta = null; pendingEpisode = null; }
+
+  private String episodeName(Library.Title t, Library.Episode e) {
+    if (t.meta == null || e.season < 0) return "";
+    JSONObject s = Tmdb.cached(this, "tv/" + t.meta.optInt("id") + "/season/" + e.season);
+    JSONArray all = s == null ? null : s.optJSONArray("episodes");
+    for (int i = 0; all != null && i < all.length(); i++)
+      if (all.optJSONObject(i).optInt("episode_number") == e.number) return all.optJSONObject(i).optString("name");
+    return "";
+  }
+
+  // ---- A show's page
+
+  private Library.Title current() {
+    for (Library.Title t : Library.group(History.all(this))) if (t.key.equals(showKey)) return t;
+    return null;
+  }
+
+  private void show() {
+    Library.Title t = current();
+    if (t == null) { screen = HOME; home(); return; }
+    topBar(t.name());
+    List<Library.Episode> mine = Library.episodes(t);
+    Library.Episode next = Library.next(t);
+    JSONObject details = t.meta == null ? null : Tmdb.cached(this, "tv/" + t.meta.optInt("id"));
+
+    List<Integer> seasons = new ArrayList<>();
+    int count = details == null ? 0 : details.optInt("number_of_seasons");
+    for (int i = 1; i <= count; i++) seasons.add(i);
+    for (Library.Episode e : mine) if (!seasons.contains(e.season)) seasons.add(e.season);
+    seasons.sort(Integer::compare);
+    if (!seasons.contains(season)) season = next != null ? next.season : mine.get(0).season;
+
+    LinearLayout split = new LinearLayout(this);
+    page.addView(split, new LinearLayout.LayoutParams(-1, 0, 1));
+
+    ScrollView leftScroll = new ScrollView(this);
+    LinearLayout left = new LinearLayout(this);
+    left.setOrientation(LinearLayout.VERTICAL);
+    left.setPadding(dp(16), dp(14), dp(16), dp(14));
+    leftScroll.addView(left);
+    split.addView(leftScroll, new LinearLayout.LayoutParams(dp(340), -1));
+    View divider = new View(this);
+    divider.setBackgroundColor(Ui.ACCENT);
+    split.addView(divider, new LinearLayout.LayoutParams(dp(3), -1));
+    left.addView(picture(t.name(), t.art(true), true, 0), new LinearLayout.LayoutParams(-1, dp(150)));
+    if (t.meta != null) {
+      String facts = t.meta.optString("year");
+      if (count > 0) facts += "  ·  " + count + (count == 1 ? " season" : " seasons");
+      if (t.meta.optDouble("rating", 0) > 0) facts += "  ·  ★ " + String.format(java.util.Locale.US, "%.1f", t.meta.optDouble("rating"));
+      left.addView(spaced(Ui.text(this, facts, 12, Ui.DIM, false), 8));
+      String about = details != null ? details.optString("overview") : t.meta.optString("overview");
+      TextView a = spaced(Ui.text(this, about, 13, Ui.INK, false), 6);
+      a.setMaxLines(4);
+      a.setEllipsize(TextUtils.TruncateAt.END);
+      left.addView(a);
+    }
+    Library.Episode start = next != null ? next : mine.get(0);
+    View play = button(left, "▶  " + (start.pos > 0 && !start.watched() ? "Resume " : "Play ") + start.code(), true, v -> play(t, start));
+    firstFocus = play;
+    button(left, "Add episode", false, v -> addToShow(t, null));
+    button(left, "Remove show", false, v -> confirmRemove(t));
+
+    LinearLayout right = new LinearLayout(this);
+    right.setOrientation(LinearLayout.VERTICAL);
+    split.addView(right, new LinearLayout.LayoutParams(0, -1, 1));
+    HorizontalScrollView tabs = new HorizontalScrollView(this);
+    LinearLayout strip = new LinearLayout(this);
+    strip.setPadding(dp(10), dp(6), dp(10), dp(6));
+    tabs.addView(strip);
+    right.addView(tabs);
+    for (int s : seasons) {
+      TextView tab = Ui.text(this, s < 0 ? "Other" : s == 0 ? "Specials" : "Season " + s, 14, s == season ? Ui.ACCENT : Ui.DIM, true);
+      tab.setPadding(dp(10), dp(6), dp(10), dp(6));
+      tab.setBackground(Ui.focusable(this, 0, 6));
+      tab.setFocusable(true);
+      tab.setTag("season" + s);
+      tab.setOnClickListener(v -> { season = s; render(); });
+      strip.addView(tab);
+    }
+    right.addView(line(-1, dp(1)));
+    scroll = new ScrollView(this);
+    LinearLayout list = new LinearLayout(this);
+    list.setOrientation(LinearLayout.VERTICAL);
+    scroll.addView(list);
+    right.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+
+    // Every episode TMDB knows about, plus any of ours it doesn't.
+    JSONObject info = t.meta == null || season < 0 ? null : Tmdb.cached(this, "tv/" + t.meta.optInt("id") + "/season/" + season);
+    JSONArray known = info == null ? new JSONArray() : info.optJSONArray("episodes");
+    java.util.TreeMap<Integer, String> names = new java.util.TreeMap<>();
+    for (int i = 0; known != null && i < known.length(); i++)
+      names.put(known.optJSONObject(i).optInt("episode_number"), known.optJSONObject(i).optString("name"));
+    List<Library.Episode> here = new ArrayList<>();
+    for (Library.Episode e : mine) if (e.season == season) here.add(e);
+    if (season >= 0) for (Library.Episode e : here) if (!names.containsKey(e.number)) names.put(e.number, "");
+    if (season < 0) {
+      for (Library.Episode e : here) episodeLine(list, t, e, "", e.path.substring(e.path.lastIndexOf('/') + 1), e.file + e.hash);
+    } else {
+      for (java.util.Map.Entry<Integer, String> n : names.entrySet()) {
+        Library.Episode have = null;
+        for (Library.Episode e : here) if (e.number == n.getKey()) have = e;
+        String name = !n.getValue().isEmpty() ? n.getValue() : "Episode " + n.getKey();
+        episodeLine(list, t, have, String.valueOf(n.getKey()), name, season + ":" + n.getKey());
       }
     }
-    card.setContentDescription(title);
-    long pos = o.optLong("position"), dur = o.optLong("duration");
-    if (pos > 0 && dur > 0) {
-      View done = new View(this);
-      done.setBackgroundColor(Color.rgb(46, 160, 110));
-      int across = dp(wide ? 186 : 100);
-      card.addView(done, new FrameLayout.LayoutParams((int) Math.min(across, across * pos / dur), dp(4), Gravity.BOTTOM));
+    fetchShow(t);
+  }
+
+  private void episodeLine(LinearLayout list, Library.Title t, Library.Episode e, String number, String name, String tag) {
+    LinearLayout row = new LinearLayout(this);
+    row.setGravity(Gravity.CENTER_VERTICAL);
+    row.setPadding(dp(18), 0, dp(18), 0);
+    row.setBackground(Ui.focusable(this, 0, 0));
+    row.setFocusable(true);
+    row.setTag("ep" + tag);
+    TextView n = Ui.text(this, number, 18, e == null ? Ui.DIM : Ui.INK, true);
+    row.addView(n, new LinearLayout.LayoutParams(dp(36), -2));
+    LinearLayout middle = new LinearLayout(this);
+    middle.setOrientation(LinearLayout.VERTICAL);
+    TextView title = Ui.text(this, name, 15, e == null ? Ui.DIM : Ui.INK, true);
+    title.setSingleLine(true);
+    title.setEllipsize(TextUtils.TruncateAt.END);
+    middle.addView(title);
+    if (e != null && e.percent() > 0 && !e.watched())
+      middle.addView(bar(e.percent()), new LinearLayout.LayoutParams(-1, dp(3)));
+    row.addView(middle, new LinearLayout.LayoutParams(0, -2, 1));
+    String state = e == null ? "Needs a link" : e.watched() ? "Watched"
+        : e.pos > 0 && e.dur > 0 ? Math.max(1, (e.dur - e.pos) / 60000) + " min left" : "Ready";
+    TextView s = Ui.text(this, state, 12, Ui.DIM, false);
+    s.setPadding(dp(12), 0, 0, 0);
+    row.addView(s);
+    int se = season;
+    row.setOnClickListener(v -> {
+      if (e != null) play(t, e); else addToShow(t, new int[] {se, Integer.parseInt(number)});
+    });
+    list.addView(row, new LinearLayout.LayoutParams(-1, dp(52)));
+    list.addView(line(-1, dp(1)));
+  }
+
+  /** Downloads the show's details and the open season's episode names, once. */
+  private void fetchShow(Library.Title t) {
+    if (t.meta == null || Tmdb.key(this).isEmpty()) return;
+    String base = "tv/" + t.meta.optInt("id");
+    for (String path : new String[] {base, season > 0 || season == 0 ? base + "/season/" + season : base}) {
+      if (Tmdb.cached(this, path) != null || !looking.add(path)) continue;
+      Engine.IO.execute(() -> {
+        try {
+          Tmdb.fetch(getApplicationContext(), path);
+          Engine.UI.post(() -> { looking.remove(path); if (!isDestroyed()) render(); });
+        } catch (Exception e) {
+          // Left in "looking" so a failure isn't retried over and over; reopening the app tries again.
+        }
+      });
     }
-    GradientDrawable ring = new GradientDrawable();
-    ring.setStroke(dp(3), Color.WHITE);
-    StateListDrawable states = new StateListDrawable();
-    states.addState(new int[] {android.R.attr.state_focused}, ring);
-    card.setForeground(states);
-    card.setOnClickListener(v -> resume(o.optString("hash")));
-    card.setOnLongClickListener(v -> { itemMenu(o); return true; });
-    return card;
+  }
+
+  private void addToShow(Library.Title t, int[] episode) {
+    pendingMeta = t.meta;
+    pendingEpisode = episode;
+    addMenu();
+  }
+
+  // ---- Buttons, rows and the Add menu
+
+  private <T extends View> T spaced(T v, int top) { v.setPadding(0, dp(top), 0, 0); return v; }
+
+  private View button(LinearLayout parent, String label, boolean primary, View.OnClickListener click) {
+    TextView b = Ui.text(this, label, 14, primary ? Ui.DARK : Ui.INK, true);
+    b.setGravity(Gravity.CENTER);
+    b.setBackground(Ui.box(this, primary ? Ui.ACCENT : 0x1affffff, 7));
+    android.graphics.drawable.StateListDrawable ring = new android.graphics.drawable.StateListDrawable();
+    android.graphics.drawable.GradientDrawable on = Ui.box(this, 0, 7);
+    on.setStroke(dp(3), primary ? Ui.INK : Ui.ACCENT);
+    ring.addState(new int[] {android.R.attr.state_focused}, on);
+    b.setForeground(ring);
+    b.setFocusable(true);
+    b.setTag(primary ? "primary" : label);
+    b.setOnClickListener(click);
+    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(40));
+    lp.setMargins(0, dp(8), 0, 0);
+    parent.addView(b, lp);
+    return b;
+  }
+
+  private void addMenu() {
+    if (screen == HOME) clearPending();
+    Dialog d = new Dialog(this);
+    d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+    LinearLayout box = new LinearLayout(this);
+    box.setOrientation(LinearLayout.VERTICAL);
+    box.setBackground(Ui.box(this, 0xff3d3056, 9));
+    box.setPadding(dp(10), dp(10), dp(10), dp(10));
+    menuItem(box, d, "From your phone", "Scan a code, paste a link or send a file", () -> go(PHONE));
+    menuItem(box, d, "Enter a link", "Type or paste on the TV", this::askLink);
+    menuItem(box, d, "Open a file", "A .torrent file stored on the box", this::pickFile);
+    d.setContentView(box);
+    Window w = d.getWindow();
+    w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+    w.setGravity(Gravity.TOP | Gravity.START);
+    WindowManager.LayoutParams p = w.getAttributes();
+    p.x = dp(152);
+    p.y = dp(58);
+    w.setAttributes(p);
+    w.setDimAmount(0.6f);
+    d.show();
+    w.setLayout(dp(360), -2);
+    box.getChildAt(0).requestFocus();
+  }
+
+  private void menuItem(LinearLayout box, Dialog d, String name, String about, Runnable then) {
+    LinearLayout item = new LinearLayout(this);
+    item.setOrientation(LinearLayout.VERTICAL);
+    item.setBackground(Ui.focusable(this, 0x12ffffff, 7));
+    item.setPadding(dp(16), dp(11), dp(16), dp(11));
+    item.setFocusable(true);
+    item.addView(Ui.text(this, name, 16, Ui.INK, true));
+    item.addView(Ui.text(this, about, 13, Ui.DIM, false));
+    item.setOnClickListener(v -> { d.dismiss(); then.run(); });
+    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+    lp.setMargins(0, dp(3), 0, dp(3));
+    box.addView(item, lp);
+  }
+
+  // ---- Settings
+
+  private void settings() {
+    topBar("Settings");
+    scroll = new ScrollView(this);
+    LinearLayout list = new LinearLayout(this);
+    list.setOrientation(LinearLayout.VERTICAL);
+    scroll.addView(list);
+    page.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+    boolean key = !Tmdb.key(this).isEmpty(), warn = Ui.warnWithoutVpn(this);
+    firstFocus = setting(list, "TMDB key", "Posters and show details", key ? "Saved" : "Not set", this::keyMenu);
+    setting(list, "Refresh artwork", "Look up every title again", "", this::refreshArtwork);
+    setting(list, "Warn when VPN is off", "Ask before connecting without it", warn ? "On" : "Off", () -> {
+      getSharedPreferences("settings", 0).edit().putBoolean("vpnWarn", !warn).apply();
+      render();
+    });
+    setting(list, "Clear watch history", "Removes everything you added", "", this::confirmClear);
+    String version = "";
+    try { version = "Version " + getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Exception ignored) { }
+    setting(list, "About", "This product uses the TMDB API but is not endorsed or certified by TMDB.", version, () -> { });
+  }
+
+  private View setting(LinearLayout list, String name, String about, String value, Runnable then) {
+    LinearLayout row = new LinearLayout(this);
+    row.setGravity(Gravity.CENTER_VERTICAL);
+    row.setPadding(dp(20), 0, dp(20), 0);
+    row.setBackground(Ui.focusable(this, 0, 0));
+    row.setFocusable(true);
+    row.setTag("set" + name);
+    LinearLayout words = new LinearLayout(this);
+    words.setOrientation(LinearLayout.VERTICAL);
+    words.addView(Ui.text(this, name, 16, Ui.INK, true));
+    words.addView(Ui.text(this, about, 12, Ui.DIM, false));
+    row.addView(words, new LinearLayout.LayoutParams(0, -2, 1));
+    row.addView(Ui.text(this, value, 13, Ui.DIM, false));
+    row.setOnClickListener(v -> then.run());
+    list.addView(row, new LinearLayout.LayoutParams(-1, dp(58)));
+    list.addView(line(-1, dp(1)));
+    return row;
   }
 
   // ---- Artwork from TMDB
 
-  private void lookUp(List<JSONObject> all) {
+  private void lookUp() {
     String key = Tmdb.key(this);
     if (key.isEmpty()) return;
-    for (JSONObject o : all) {
+    for (JSONObject o : History.all(this)) {
       String hash = o.optString("hash");
       if (o.has("meta") || o.optBoolean("noMatch") || !looking.add(hash)) continue;
       String release = o.optString("release", o.optString("title"));
@@ -195,6 +674,19 @@ public class MainActivity extends Activity {
         }
       });
     }
+    // Episode names for "Continue watching".
+    for (Library.Title t : Library.group(History.all(this))) {
+      Library.Episode e = t.tv && t.meta != null ? Library.next(t) : null;
+      if (e == null || e.season < 0) continue;
+      String path = "tv/" + t.meta.optInt("id") + "/season/" + e.season;
+      if (Tmdb.cached(this, path) != null || !looking.add(path)) continue;
+      Engine.IO.execute(() -> {
+        try {
+          Tmdb.fetch(getApplicationContext(), path);
+          Engine.UI.post(() -> { if (!isDestroyed()) render(); });
+        } catch (Exception ignored) { }
+      });
+    }
   }
 
   private void setMatch(String hash, JSONObject meta) {
@@ -204,30 +696,45 @@ public class MainActivity extends Activity {
       if (meta == null) item.put("noMatch", true); else { item.put("meta", meta); item.remove("noMatch"); }
     } catch (Exception e) { return; }
     History.put(this, hash, item);
-    refresh();
+    if (screen == HOME) render();
   }
 
-  private void itemMenu(JSONObject o) {
-    JSONObject meta = o.optJSONObject("meta");
-    String title = meta == null ? o.optString("title") : meta.optString("title") + "  " + meta.optString("year");
-    new AlertDialog.Builder(this).setTitle(title)
+  private void refreshArtwork() {
+    if (Tmdb.key(this).isEmpty()) { toast("Add your TMDB key first"); return; }
+    for (JSONObject o : History.all(this)) {
+      JSONObject meta = o.optJSONObject("meta");
+      if (meta != null && meta.optBoolean("fixed")) continue; // Chosen by hand: leave it.
+      o.remove("meta");
+      o.remove("noMatch");
+      History.put(this, o.optString("hash"), o);
+    }
+    Tmdb.forget(this);
+    looking.clear();
+    badKeyShown = false;
+    toast("Refreshing artwork…");
+    go(HOME);
+  }
+
+  private void titleMenu(Library.Title t) {
+    new AlertDialog.Builder(this).setTitle(t.name())
         .setItems(new String[] {"Fix match", "Remove from history"}, (d, i) -> {
-          if (i == 0) fixMatch(o); else confirmRemove(o);
+          if (i == 0) fixMatch(t); else confirmRemove(t);
         }).show();
   }
 
-  private void fixMatch(JSONObject o) {
-    if (Tmdb.key(this).isEmpty()) { toast("Add your artwork key first"); return; }
+  private void fixMatch(Library.Title t) {
+    if (Tmdb.key(this).isEmpty()) { toast("Add your TMDB key in Settings first"); return; }
     EditText e = new EditText(this);
     e.setSingleLine(true);
+    JSONObject o = t.items.get(0);
     e.setText(Names.parse(o.optString("release", o.optString("title"))).title);
     new AlertDialog.Builder(this).setTitle("Search TMDB for").setView(e)
-        .setPositiveButton("Movies", (d, w) -> searchFor(o, "movie", e.getText().toString()))
-        .setNeutralButton("TV shows", (d, w) -> searchFor(o, "tv", e.getText().toString()))
+        .setPositiveButton("Movies", (d, w) -> searchFor(t, "movie", e.getText().toString()))
+        .setNeutralButton("TV shows", (d, w) -> searchFor(t, "tv", e.getText().toString()))
         .setNegativeButton("Cancel", null).show();
   }
 
-  private void searchFor(JSONObject o, String kind, String words) {
+  private void searchFor(Library.Title t, String kind, String words) {
     String key = Tmdb.key(this);
     Engine.IO.execute(() -> {
       try {
@@ -238,8 +745,11 @@ public class MainActivity extends Activity {
           String[] names = new String[found.length()];
           for (int i = 0; i < names.length; i++)
             names[i] = found.optJSONObject(i).optString("title") + "  " + found.optJSONObject(i).optString("year");
-          new AlertDialog.Builder(this).setTitle("Which one?")
-              .setItems(names, (d, i) -> setMatch(o.optString("hash"), found.optJSONObject(i))).show();
+          new AlertDialog.Builder(this).setTitle("Which one?").setItems(names, (d, i) -> {
+            JSONObject meta = found.optJSONObject(i);
+            try { meta.put("fixed", true); } catch (Exception ignored) { }
+            for (JSONObject o : t.items) setMatch(o.optString("hash"), meta);
+          }).show();
         });
       } catch (Exception ex) {
         Engine.UI.post(() -> toast(String.valueOf(ex.getMessage())));
@@ -248,10 +758,9 @@ public class MainActivity extends Activity {
   }
 
   private void keyMenu() {
-    String status = Tmdb.key(this).isEmpty() ? "No key yet" : "A key is saved";
-    new AlertDialog.Builder(this).setTitle("TMDB artwork key: " + status)
+    new AlertDialog.Builder(this).setTitle("TMDB key")
         .setItems(new String[] {"Send from phone", "Type it here", "Remove key"}, (d, i) -> {
-          if (i == 0) showPhone(true);
+          if (i == 0) { keyFromPhone = true; go(PHONE); }
           else if (i == 1) {
             EditText e = new EditText(this);
             e.setSingleLine(true);
@@ -259,7 +768,7 @@ public class MainActivity extends Activity {
             new AlertDialog.Builder(this).setTitle("TMDB API key").setView(e)
                 .setPositiveButton("Save", (x, w) -> useKey(e.getText().toString()))
                 .setNegativeButton("Cancel", null).show();
-          } else { Tmdb.saveKey(this, ""); toast("Key removed"); }
+          } else { Tmdb.saveKey(this, ""); render(); }
         }).show();
   }
 
@@ -278,12 +787,50 @@ public class MainActivity extends Activity {
             History.put(this, o.optString("hash"), o);
           }
           toast("Key saved. Fetching artwork…");
-          refresh();
+          go(HOME);
         });
       } catch (Exception e) {
         Engine.UI.post(() -> toast(String.valueOf(e.getMessage())));
       }
     });
+  }
+
+  // ---- Adding
+
+  private boolean keyFromPhone;
+
+  private void phoneScreen() {
+    boolean forKey = keyFromPhone;
+    keyFromPhone = false;
+    topBar(forKey ? "Send your TMDB key" : "Add from your phone");
+    try {
+      phone = new PhoneServer((link, bytes) -> Engine.UI.post(() -> {
+        if (screen != PHONE) return;
+        go(pendingMeta != null ? SHOW : HOME);
+        if (forKey) useKey(link); else if (bytes != null) open(null, bytes); else submit(link);
+      }), forKey);
+    } catch (IOException e) { toast("Could not start: " + e.getMessage()); return; }
+    String url = phone.url();
+    if (url == null) { toast("Connect the box to your home network first"); return; }
+    LinearLayout body = new LinearLayout(this);
+    body.setPadding(dp(60), dp(54), dp(60), 0);
+    ImageView qr = new ImageView(this);
+    qr.setImageBitmap(Qr.bitmap(url, dp(236)));
+    body.addView(qr, new LinearLayout.LayoutParams(dp(236), dp(236)));
+    LinearLayout steps = new LinearLayout(this);
+    steps.setOrientation(LinearLayout.VERTICAL);
+    steps.setPadding(dp(44), dp(8), 0, 0);
+    String[] lines = {"1. Scan with your phone on the same Wi-Fi.",
+        forKey ? "2. Paste your TMDB API key and send it." : "2. Paste a magnet or .torrent link, or upload a file.",
+        forKey ? "3. Posters fill in on the TV." : "3. It appears in your library with its artwork."};
+    for (String s : lines) {
+      TextView t = Ui.text(this, s, 17, Ui.INK, false);
+      t.setPadding(0, 0, 0, dp(18));
+      steps.addView(t);
+    }
+    steps.addView(Ui.text(this, "Or visit " + url, 14, Ui.DIM, false));
+    body.addView(steps);
+    page.addView(body);
   }
 
   private void askLink() {
@@ -315,7 +862,7 @@ public class MainActivity extends Activity {
     Intent i = new Intent(Intent.ACTION_GET_CONTENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE);
     try { startActivityForResult(i, 1); } catch (ActivityNotFoundException e) {
       new AlertDialog.Builder(this).setTitle("No file picker on this box")
-          .setMessage("Open the .torrent from a file manager and choose Torrent TV, or use Add from phone.")
+          .setMessage("Open the .torrent from a file manager and choose Movies & TV, or add it from your phone.")
           .setPositiveButton("OK", null).show();
     }
   }
@@ -335,49 +882,44 @@ public class MainActivity extends Activity {
     });
   }
 
-  private void showPhone(boolean forKey) {
-    closePhone();
-    try {
-      phone = new PhoneServer((link, bytes) -> Engine.UI.post(() -> {
-        closePhone();
-        if (forKey) useKey(link); else if (bytes != null) open(null, bytes); else submit(link);
-      }), forKey);
-    } catch (IOException e) { toast("Could not start: " + e.getMessage()); return; }
-    String url = phone.url();
-    if (url == null) { closePhone(); toast("Connect the box to your home network first"); return; }
-    LinearLayout box = new LinearLayout(this);
-    box.setOrientation(LinearLayout.VERTICAL);
-    box.setGravity(Gravity.CENTER_HORIZONTAL);
-    box.setPadding(dp(24), dp(12), dp(24), dp(12));
-    ImageView qr = new ImageView(this);
-    qr.setImageBitmap(Qr.bitmap(url, dp(220)));
-    box.addView(qr, new LinearLayout.LayoutParams(dp(220), dp(220)));
-    box.addView(text("Scan with your phone on the same Wi-Fi, or visit\n" + url, 16, Color.WHITE));
-    phoneDialog = new AlertDialog.Builder(this).setTitle(forKey ? "Send your artwork key" : "Add from phone").setView(box)
-        .setNegativeButton("Close", null).create();
-    phoneDialog.setOnDismissListener(d -> { if (phone != null) phone.close(); phone = null; });
-    phoneDialog.show();
+  // ---- Loading a torrent
+
+  private void resume(String hash, int file) { start(hash, null, null, file); }
+
+  private void open(String link, byte[] torrent) { start(null, link, torrent, -1); }
+
+  private void start(String saved, String link, byte[] torrent, int file) {
+    if (!Ui.warnWithoutVpn(this) || Ui.vpnOn(this)) { load(saved, link, torrent, file, false); return; }
+    new AlertDialog.Builder(this).setTitle("Your VPN is off")
+        .setMessage("Other people sharing this torrent will be able to see your address.")
+        .setPositiveButton("Open VPN", (d, w) -> Ui.openVpn(this))
+        .setNeutralButton("Continue anyway", (d, w) -> load(saved, link, torrent, file, true))
+        .setNegativeButton("Cancel", null).show();
   }
 
-  private void closePhone() {
-    if (phoneDialog != null) phoneDialog.dismiss();
-    if (phone != null) phone.close();
-    phone = null;
-    phoneDialog = null;
+  private void cancelLoading() {
+    job++;
+    loading.setVisibility(View.GONE);
+    page.setVisibility(View.VISIBLE);
+    render();
+    View back = beforeLoading == null ? null : page.findViewWithTag(beforeLoading);
+    if (back != null) back.requestFocus();
   }
 
-  private void resume(String hash) { start(hash, null, null); }
-
-  private void open(String link, byte[] torrent) { start(null, link, torrent); }
-
-  /** Loads a torrent (saved, link or file), waits for its file list, then asks which video to play. */
-  private void start(String saved, String link, byte[] torrent) {
+  /** Loads a torrent (saved, link or file), waits for its file list, then plays or asks which video. */
+  private void load(String saved, String link, byte[] torrent, int wanted, boolean withoutVpn) {
     int mine = ++job;
-    if (progress != null) progress.dismiss();
-    progress = new AlertDialog.Builder(this).setTitle("Loading torrent")
-        .setMessage("Looking for peers…").setNegativeButton("Cancel", (d, w) -> job++)
-        .setOnCancelListener(d -> job++).create();
-    progress.show();
+    JSONObject known = saved == null ? new JSONObject() : History.get(this, saved);
+    JSONObject meta = known.has("meta") ? known.optJSONObject("meta") : pendingMeta;
+    JSONObject join = saved == null ? pendingMeta : null;
+    int[] episode = saved == null ? pendingEpisode : null;
+    clearPending();
+    loading.show(meta != null ? meta.optString("title") : known.optString("title", "Loading"),
+        meta == null ? "" : meta.optString("backdrop"));
+    View focused = page.findFocus();
+    if (focused != null) beforeLoading = focused.getTag();
+    page.setVisibility(View.INVISIBLE);
+    loading.requestFocus();
     Engine.IO.execute(() -> {
       try {
         Engine.ensure(getApplicationContext());
@@ -387,10 +929,12 @@ public class MainActivity extends Activity {
           if (mine != job) { Engine.drop(hash); return; }
           Thread.sleep(1000);
           s = Engine.get(hash);
+          String line = "Finding peers…  " + Loading.peers(s);
+          Engine.UI.post(() -> { if (mine == job) loading.status(line); });
         }
         if (Engine.files(s).length() == 0) throw new IOException("No peers answered with the file list");
         JSONObject item = History.get(this, hash);
-        item.put("hash", hash).put("updated", System.currentTimeMillis());
+        item.put("hash", hash).put("updated", System.currentTimeMillis()).put("files", Engine.files(s));
         String title = s.optString("title");
         if (title.isEmpty()) title = s.optString("name", hash);
         item.put("title", title);
@@ -399,10 +943,12 @@ public class MainActivity extends Activity {
           JSONObject f = Engine.files(s).getJSONObject(i);
           if (biggest == null || f.optLong("length") > biggest.optLong("length")) biggest = f;
         }
-        String file = biggest.optString("path");
-        file = file.substring(file.lastIndexOf('/') + 1);
+        String largest = biggest.optString("path");
+        largest = largest.substring(largest.lastIndexOf('/') + 1);
         // A season pack's title names the show better than one of its episodes.
-        item.put("release", Names.parse(title).tv || Names.parse(title).year > 0 ? title : file);
+        item.put("release", Names.parse(title).tv || Names.parse(title).year > 0 ? title : largest);
+        if (join != null) { item.put("meta", join); item.remove("noMatch"); }
+        if (episode != null) item.put("episode", new JSONArray().put(episode[0]).put(episode[1]));
         if (torrent != null) {
           try (OutputStream o = new FileOutputStream(History.torrentFile(this, hash))) { o.write(torrent); }
         } else if (link != null) item.put("link", link);
@@ -410,14 +956,12 @@ public class MainActivity extends Activity {
         JSONArray files = Engine.files(s);
         Engine.UI.post(() -> {
           if (mine != job || isFinishing()) return;
-          progress.dismiss();
-          refresh();
-          choose(hash, files, item.optInt("file", -1));
+          choose(hash, files, wanted, episode, withoutVpn);
         });
       } catch (Exception e) {
         Engine.UI.post(() -> {
           if (mine != job || isFinishing()) return;
-          progress.dismiss();
+          cancelLoading();
           new AlertDialog.Builder(this).setTitle("Could not load torrent").setMessage(String.valueOf(e.getMessage()))
               .setPositiveButton("OK", null).show();
         });
@@ -425,15 +969,22 @@ public class MainActivity extends Activity {
     });
   }
 
-  private void choose(String hash, JSONArray files, int last) {
+  private void choose(String hash, JSONArray files, int wanted, int[] episode, boolean withoutVpn) {
     List<JSONObject> videos = new ArrayList<>();
-    for (int i = 0; i < files.length(); i++) {
-      JSONObject f = files.optJSONObject(i);
-      if (f.optString("path").matches("(?i).*\\.(mp4|m4v|mkv|webm|avi|mov|ts|m2ts|mpg|mpeg|flv|3gp)$")) videos.add(f);
-    }
-    if (videos.isEmpty()) { Engine.drop(hash); toast("No playable video in this torrent"); return; }
+    for (int i = 0; i < files.length(); i++)
+      if (Library.isVideo(files.optJSONObject(i).optString("path"))) videos.add(files.optJSONObject(i));
+    if (videos.isEmpty()) { Engine.drop(hash); cancelLoading(); toast("No playable video in this torrent"); return; }
     videos.sort((a, b) -> a.optString("path").compareToIgnoreCase(b.optString("path")));
-    if (videos.size() == 1) { play(hash, videos.get(0).optInt("id")); return; }
+    for (JSONObject f : videos) {
+      int[] se = Names.episode(f.optString("path"));
+      if (f.optInt("id") == wanted || (episode != null && se != null && se[0] == episode[0] && se[1] == episode[1])) {
+        launch(hash, f.optInt("id"), withoutVpn);
+        return;
+      }
+    }
+    if (videos.size() == 1) { launch(hash, videos.get(0).optInt("id"), withoutVpn); return; }
+    cancelLoading();
+    int last = History.get(this, hash).optInt("file", -1);
     String[] names = new String[videos.size()];
     int checked = 0;
     for (int i = 0; i < names.length; i++) {
@@ -443,18 +994,25 @@ public class MainActivity extends Activity {
       if (f.optInt("id") == last) { checked = i; names[i] = "▶ " + names[i]; }
     }
     AlertDialog d = new AlertDialog.Builder(this).setTitle("Choose a video")
-        .setItems(names, (x, i) -> play(hash, videos.get(i).optInt("id"))).create();
+        .setItems(names, (x, i) -> launch(hash, videos.get(i).optInt("id"), withoutVpn)).create();
     d.show();
     d.getListView().setSelection(checked);
   }
 
-  private void play(String hash, int id) {
-    startActivity(new Intent(this, PlayerActivity.class).putExtra("hash", hash).putExtra("file", id));
+  private void launch(String hash, int id, boolean withoutVpn) {
+    // The loading screen stays up until the player covers it.
+    startActivity(new Intent(this, PlayerActivity.class).putExtra("hash", hash).putExtra("file", id)
+        .putExtra("withoutVpn", withoutVpn));
+    overridePendingTransition(0, 0);
+    Engine.UI.postDelayed(() -> { if (loading.getVisibility() == View.VISIBLE) cancelLoading(); }, 800);
   }
 
-  private void confirmRemove(JSONObject o) {
-    new AlertDialog.Builder(this).setTitle("Remove from history?").setMessage(o.optString("title"))
-        .setPositiveButton("Remove", (d, w) -> { History.remove(this, o.optString("hash")); first.requestFocus(); refresh(); })
+  private void confirmRemove(Library.Title t) {
+    new AlertDialog.Builder(this).setTitle("Remove from history?").setMessage(t.name())
+        .setPositiveButton("Remove", (d, w) -> {
+          for (JSONObject o : t.items) History.remove(this, o.optString("hash"));
+          go(HOME);
+        })
         .setNegativeButton("Cancel", null).show();
   }
 
@@ -462,28 +1020,9 @@ public class MainActivity extends Activity {
     new AlertDialog.Builder(this).setTitle("Clear all history?")
         .setPositiveButton("Clear", (d, w) -> {
           for (JSONObject o : History.all(this)) History.remove(this, o.optString("hash"));
-          refresh();
+          go(HOME);
         }).setNegativeButton("Cancel", null).show();
   }
 
   private void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_LONG).show(); }
-
-  private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
-
-  private TextView text(String s, int size, int color) {
-    TextView t = new TextView(this);
-    t.setText(s);
-    t.setTextSize(size);
-    t.setTextColor(color);
-    return t;
-  }
-
-  private Button button(ViewGroup parent, String label, View.OnClickListener click) {
-    Button b = new Button(this);
-    b.setText(label);
-    b.setAllCaps(false);
-    b.setOnClickListener(click);
-    parent.addView(b);
-    return b;
-  }
 }
