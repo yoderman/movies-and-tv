@@ -1,0 +1,36 @@
+plugins { id 'com.android.application' version '8.5.2' }
+
+// The signing key is never in the repository. The build workflow supplies it from GitHub secrets.
+def keyFile = System.getenv('SIGNING_FILE')
+
+android {
+  namespace 'app.torrenttv'
+  compileSdk 34
+  defaultConfig {
+    applicationId 'app.torrenttv'
+    minSdk 26
+    targetSdk 34
+    versionCode((findProperty('buildNumber') ?: '3') as Integer)
+    versionName '0.2'
+  }
+  signingConfigs {
+    if (keyFile) {
+      personal {
+        storeFile file(keyFile)
+        storePassword System.getenv('SIGNING_PASSWORD')
+        keyAlias 'test'
+        keyPassword System.getenv('SIGNING_PASSWORD')
+      }
+    }
+  }
+  buildTypes { release { if (keyFile) signingConfig signingConfigs.personal } }
+  compileOptions { sourceCompatibility JavaVersion.VERSION_1_8; targetCompatibility JavaVersion.VERSION_1_8 }
+  // The torrent engine is run as a program, so it has to be unpacked on the box.
+  packagingOptions { jniLibs { useLegacyPackaging true } }
+  lint { checkReleaseBuilds false }
+}
+
+dependencies {
+  implementation 'androidx.media3:media3-exoplayer:1.4.1'
+  implementation 'androidx.media3:media3-ui:1.4.1'
+}
