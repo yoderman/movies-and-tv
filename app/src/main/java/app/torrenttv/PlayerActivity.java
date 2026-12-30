@@ -66,7 +66,7 @@ public class PlayerActivity extends Activity {
           && (player.getPlaybackState() != Player.STATE_READY || view.isControllerFullyVisible());
       stats.setVisibility(show && started ? View.VISIBLE : View.GONE);
       if (++count % 5 == 0) save();
-      Engine.IO.execute(() -> {
+      if (!Free.is(hash)) Engine.IO.execute(() -> {
         try {
           JSONObject s = Engine.get(hash);
           String line = Loading.peers(s);
@@ -128,7 +128,7 @@ public class PlayerActivity extends Activity {
     setIntent(i);
     if (hash.equals(nextHash) && file == nextFile) return;
     close();
-    if (!hash.equals(nextHash)) Engine.drop(hash);
+    if (!hash.equals(nextHash) && !Free.is(hash)) Engine.drop(hash);
     hash = nextHash;
     file = nextFile;
     withoutVpn = i.getBooleanExtra("withoutVpn", withoutVpn);
@@ -137,7 +137,7 @@ public class PlayerActivity extends Activity {
 
   /** Stops and asks if the VPN is off and the person hasn't already said to carry on. */
   private boolean checkVpn() {
-    if (!active || withoutVpn || !Ui.warnWithoutVpn(this) || Ui.vpnOn(this)) return true;
+    if (!active || withoutVpn || Free.is(hash) || !Ui.warnWithoutVpn(this) || Ui.vpnOn(this)) return true;
     if (asking) return false;
     asking = true;
     if (player != null) player.pause();
@@ -164,6 +164,22 @@ public class PlayerActivity extends Activity {
     if (!checkVpn()) return;
     String wanted = hash;
     int mine = ++generation;
+    if (Free.is(wanted)) {
+      // A plain download from the Internet Archive: no engine or torrent involved.
+      Engine.IO.execute(() -> {
+        try {
+          String url = Free.url(wanted.substring(3));
+          Engine.UI.post(() -> {
+            if (!active || mine != generation) return;
+            loading.status("Buffering…");
+            start(url, item.optString("title"), new ArrayList<>());
+          });
+        } catch (Exception e) {
+          Engine.UI.post(() -> { if (active && mine == generation) fail("Could not reach the Internet Archive. " + e.getMessage()); });
+        }
+      });
+      return;
+    }
     Engine.IO.execute(() -> {
       try {
         Engine.ensure(getApplicationContext());
@@ -201,6 +217,10 @@ public class PlayerActivity extends Activity {
           .setMimeType(mime).setLabel(p.substring(p.lastIndexOf('/') + 1)).build());
     }
 
+    start(Engine.streamUrl(hash, file, path), path, subs);
+  }
+
+  private void start(String url, String path, List<MediaItem.SubtitleConfiguration> subs) {
     player = new ExoPlayer.Builder(this).setSeekBackIncrementMs(10000).setSeekForwardIncrementMs(30000).build();
     // Asking for audio focus is what makes whatever else is playing stop.
     player.setAudioAttributes(new AudioAttributes.Builder().setUsage(C.USAGE_MEDIA)
@@ -234,7 +254,7 @@ public class PlayerActivity extends Activity {
       @Override public void onPlaybackStateChanged(int s) { if (s == Player.STATE_ENDED) finish(); }
     });
     view.setPlayer(player);
-    player.setMediaItem(new MediaItem.Builder().setUri(Engine.streamUrl(hash, file, path)).setSubtitleConfigurations(subs).build());
+    player.setMediaItem(new MediaItem.Builder().setUri(url).setSubtitleConfigurations(subs).build());
     JSONObject item = History.get(this, hash);
     long[] left = Library.progress(item, file);
     JSONObject old = item.optJSONObject("positions");
@@ -365,7 +385,7 @@ public class PlayerActivity extends Activity {
     active = false;
     getSystemService(ConnectivityManager.class).unregisterNetworkCallback(network);
     close();
-    Engine.drop(hash);
+    if (!Free.is(hash)) Engine.drop(hash);
     Engine.hidden();
     // Stopped while in the corner means the window was closed.
     if (isInPictureInPictureMode()) finish();

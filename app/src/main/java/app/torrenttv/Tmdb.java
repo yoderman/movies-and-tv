@@ -79,6 +79,10 @@ final class Tmdb {
     c.getSharedPreferences("tmdbcache", 0).edit().putString(path, get(key(c), api(path)).toString()).apply();
   }
 
+  static void keep(Context c, String path, JSONObject value) {
+    c.getSharedPreferences("tmdbcache", 0).edit().putString(path, value.toString()).apply();
+  }
+
   static void forget(Context c) { c.getSharedPreferences("tmdbcache", 0).edit().clear().apply(); }
 
   // ---- Pictures: saved on the box, so each is downloaded once
@@ -89,7 +93,7 @@ final class Tmdb {
 
   static void show(ImageView into, String path, String size) {
     if (path == null || path.isEmpty()) return;
-    String name = size + path.replace("/", "_");
+    String name = size + path.replaceAll("[/:]", "_");
     into.setTag(name);
     Bitmap have = memory.get(name);
     if (have != null) { into.setImageBitmap(have); return; }
@@ -98,7 +102,7 @@ final class Tmdb {
       try {
         File f = new File(dir, name);
         if (!f.exists()) {
-          HttpURLConnection c = (HttpURLConnection) new URL("https://image.tmdb.org/t/p/" + size + path).openConnection();
+          HttpURLConnection c = (HttpURLConnection) new URL(path.startsWith("http") ? path : "https://image.tmdb.org/t/p/" + size + path).openConnection();
           c.setConnectTimeout(10000);
           c.setReadTimeout(15000);
           byte[] bytes = Engine.readAll(c.getInputStream(), 4 << 20);

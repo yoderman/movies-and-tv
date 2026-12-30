@@ -22,7 +22,16 @@ final class Library {
       return tv ? Names.parse(o.optString("release", o.optString("title"))).title : o.optString("title", "Untitled");
     }
 
-    String art(boolean wide) { return meta == null ? "" : meta.optString(wide ? "backdrop" : "poster"); }
+    String art(boolean wide) {
+      String a = meta == null ? "" : meta.optString(wide ? "backdrop" : "poster");
+      return a.isEmpty() && items.get(0).has("free") ? Free.thumbnail(items.get(0).optString("free")) : a;
+    }
+
+    /** True if it is only here because a free film was played. */
+    boolean onlyFree() {
+      for (JSONObject o : items) if (!o.has("free")) return false;
+      return true;
+    }
   }
 
   static final class Episode {
