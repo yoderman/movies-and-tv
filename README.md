@@ -7,3 +7,6 @@ Media3 for playback. Only stream what you have the right to.
 Install the newest release: `adb install -r TorrentTV.apk`
 
 Licensed under GPL-3.0.
+
+Artwork and details come from TMDB with your own API key. This product uses the TMDB API but is not
+endorsed or certified by TMDB.

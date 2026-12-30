@@ -14,9 +14,11 @@ final class PhoneServer {
   private final Receiver receiver;
   private final String pin = String.format("%06d", new SecureRandom().nextInt(1000000));
   private int wrong;
+  private final String page;
 
-  PhoneServer(Receiver r) throws IOException {
+  PhoneServer(Receiver r, boolean forKey) throws IOException {
     receiver = r;
+    page = forKey ? KEY_PAGE : PAGE;
     socket = new ServerSocket();
     socket.setReuseAddress(true);
     socket.bind(new InetSocketAddress(8098));
@@ -71,7 +73,7 @@ final class PhoneServer {
       if (++wrong >= 20) close();
       return;
     }
-    if (!request[0].equals("POST")) { reply(out, "200 OK", PAGE); return; }
+    if (!request[0].equals("POST")) { reply(out, "200 OK", page); return; }
     if (length <= 0 || length > 12 << 20) { reply(out, "413 Too Large", "Too large"); return; }
     byte[] body = new byte[length];
     new DataInputStream(in).readFully(body);
@@ -84,7 +86,7 @@ final class PhoneServer {
       if (key.equals("link")) link = value.trim();
       if (key.equals("file") && !value.isEmpty()) torrent = Base64.getDecoder().decode(value);
     }
-    if (link.isEmpty() && torrent == null) { reply(out, "200 OK", PAGE); return; }
+    if (link.isEmpty() && torrent == null) { reply(out, "200 OK", page); return; }
     reply(out, "200 OK", "<meta name=viewport content='width=device-width'><h2>Sent. Look at your TV.</h2>");
     receiver.got(link, torrent);
   }
@@ -96,6 +98,12 @@ final class PhoneServer {
     out.write(b);
     out.flush();
   }
+
+  private static final String KEY_PAGE = "<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
+      + "<title>Torrent TV</title><style>body{font:18px sans-serif;margin:24px;max-width:520px}"
+      + "input,button{font:inherit;width:100%;box-sizing:border-box;margin:8px 0;padding:12px}</style>"
+      + "<h2>TMDB API key</h2><form method=post><input type=password name=link autocomplete=off placeholder='Paste your API key'>"
+      + "<button>Send to TV</button></form>";
 
   private static final String PAGE = "<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
       + "<title>Torrent TV</title><style>body{font:18px sans-serif;margin:24px;max-width:520px}"

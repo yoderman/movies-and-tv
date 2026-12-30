@@ -28,7 +28,7 @@ jobs:
             echo "$SIGNING_KEY" | base64 -d > "$RUNNER_TEMP/key.p12"
             export SIGNING_FILE="$RUNNER_TEMP/key.p12"
           fi
-          gradle --no-daemon :app:assembleRelease -PbuildNumber=$((GITHUB_RUN_NUMBER + 2))
+          gradle --no-daemon :app:assembleRelease -PbuildNumber=$((GITHUB_RUN_NUMBER + 10))
       - name: Publish a release
         if: env.HAS_KEY == 'true'
         env:
