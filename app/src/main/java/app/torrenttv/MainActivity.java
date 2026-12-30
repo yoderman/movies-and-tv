@@ -30,9 +30,9 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 public class MainActivity extends Activity {
-  private static final int HOME = 0, SETTINGS = 1, SHOW = 2, PHONE = 3, DETAILS = 4;
+  private static final int HOME = 0, SETTINGS = 1, SHOW = 2, PHONE = 3, DETAILS = 4, BROWSE = 5;
 
-  private int screen = HOME, season = -2, job, returnTo = HOME;
+  private int screen = HOME, season = -2, job, returnTo = HOME, detailsFrom = HOME;
   private Free.Film film; // The free film on the details page, or null for one of your own.
   private String showKey;
   private FrameLayout root;
@@ -91,6 +91,11 @@ public class MainActivity extends Activity {
   @Override public void onBackPressed() {
     if (loading.getVisibility() == View.VISIBLE) { cancelLoading(); return; }
     if (screen == PHONE) go(returnTo);
+    else if (screen == DETAILS && detailsFrom == BROWSE) {
+      go(BROWSE);
+      View card = browseFocus == null ? null : page.findViewWithTag(browseFocus);
+      if (card != null) card.post(card::requestFocus);
+    }
     else if (screen != HOME) go(HOME);
     else if (scroll != null && scroll.getScrollY() > 0) { scroll.scrollTo(0, 0); firstFocus.requestFocus(); }
     else super.onBackPressed();
@@ -127,6 +132,7 @@ public class MainActivity extends Activity {
     else if (screen == SHOW) show();
     else if (screen == PHONE) phoneScreen();
     else if (screen == DETAILS) details();
+    else if (screen == BROWSE) browse();
     else home();
     View back = keep == null ? null : page.findViewWithTag(keep);
     if (back != null) {
@@ -271,7 +277,7 @@ public class MainActivity extends Activity {
     addRow(rows, "Continue watching", going, true);
     addRow(rows, "TV shows", shows, false);
     addRow(rows, "Movies", movies, false);
-    freeRow(rows);
+    classicsRow(rows);
     if (shows.isEmpty() && movies.isEmpty()) {
       TextView none = Ui.text(this, "Your own movies and shows appear here. Choose Add to send a link or a .torrent file.", 16, Ui.DIM, false);
       none.setPadding(dp(14), dp(28), 0, 0);
@@ -379,13 +385,14 @@ public class MainActivity extends Activity {
       if (t.tv) { showKey = t.key; season = -2; go(SHOW); return; }
       showKey = t.key;
       film = null;
+      detailsFrom = HOME;
       go(DETAILS);
     });
     return card;
   }
 
-  private void freeRow(LinearLayout rows) {
-    TextView head = Ui.text(this, "Free to watch", 12, Ui.ACCENT, true);
+  private void classicsRow(LinearLayout rows) {
+    TextView head = Ui.text(this, "Classics  ·  today's picks", 12, Ui.ACCENT, true);
     head.setPadding(dp(12), dp(6), 0, 0);
     rows.addView(head);
     HorizontalScrollView across = new HorizontalScrollView(this);
@@ -395,16 +402,35 @@ public class MainActivity extends Activity {
     across.addView(row);
     rows.addView(across);
     rows.addView(line(-1, dp(1)));
-    for (Free.Film f : Free.ALL) {
+
+    TextView all = Ui.text(this, "Browse\nall", 15, Ui.INK, true);
+    all.setGravity(Gravity.CENTER);
+    all.setBackground(Ui.box(this, 0x1affffff, 6));
+    all.setForeground(Ui.ring(this));
+    all.setFocusable(true);
+    all.setTag("browse");
+    all.setOnClickListener(v -> openBrowse());
+    LinearLayout.LayoutParams first = new LinearLayout.LayoutParams(dp(92), dp(128));
+    first.setMargins(dp(3), 0, dp(8), 0);
+    row.addView(all, first);
+
+    List<Free.Film> picks = Free.today(this);
+    for (Free.Film f : picks) {
       FrameLayout card = picture(f.title, freeArt(f, false), false, 0);
       card.setForeground(Ui.ring(this));
       card.setFocusable(true);
       card.setContentDescription(f.title);
       card.setTag("f:" + f.id);
-      card.setOnClickListener(v -> { film = f; go(DETAILS); });
+      card.setOnClickListener(v -> openFilm(f, HOME));
       LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(92), dp(128));
       lp.setMargins(dp(3), 0, dp(8), 0);
       row.addView(card, lp);
+    }
+    if (picks.isEmpty()) {
+      TextView wait = Ui.text(this, "Fetching today's films…", 13, Ui.DIM, false);
+      wait.setGravity(Gravity.CENTER_VERTICAL);
+      wait.setPadding(dp(10), 0, 0, 0);
+      row.addView(wait, new LinearLayout.LayoutParams(-2, dp(128)));
     }
   }
 
@@ -412,6 +438,169 @@ public class MainActivity extends Activity {
     JSONObject m = Free.meta(this, f);
     String a = m == null ? "" : m.optString(wide ? "backdrop" : "poster");
     return a.isEmpty() ? Free.thumbnail(f.id) : a;
+  }
+
+  private void openFilm(Free.Film f, int from) {
+    if (from == BROWSE) browseFocus = "b:" + f.id;
+    film = f;
+    detailsFrom = from;
+    go(DETAILS);
+  }
+
+  // ---- Every classic, searchable
+
+  private static final int ACROSS = 9, PER_PAGE = 45;
+  private final List<Free.Film> results = new ArrayList<>();
+  private final Set<String> seen = new HashSet<>();
+  private String genre = "All", words = "", browseError = "", browseFocus;
+  private int nextPage = 1, search;
+  private boolean fetching, more;
+  private LinearLayout grid;
+  private TextView note;
+
+  private void openBrowse() {
+    browseFocus = null;
+    go(BROWSE);
+    if (results.isEmpty()) newSearch();
+  }
+
+  private void newSearch() {
+    search++;
+    results.clear();
+    seen.clear();
+    nextPage = 1;
+    more = true;
+    fetching = false;
+    browseError = "";
+    browseFocus = null;
+    render();
+    nextResults();
+  }
+
+  private void nextResults() {
+    if (fetching || !more) return;
+    fetching = true;
+    showNote();
+    int mine = search, page = nextPage;
+    String g = genre, w = words;
+    Engine.IO.execute(() -> {
+      try {
+        List<Free.Film> found = Free.search(g, w, page, PER_PAGE);
+        Engine.UI.post(() -> {
+          if (mine != search) return;
+          fetching = false;
+          nextPage++;
+          int before = results.size();
+          Free.addNew(results, found, seen);
+          more = !found.isEmpty();
+          if (screen == BROWSE) {
+            addCards(before);
+            showNote();
+            // A page can be nothing but copies of films already listed.
+            if (results.size() == before) nextResults();
+          }
+        });
+      } catch (Exception e) {
+        Engine.UI.post(() -> {
+          if (mine != search) return;
+          fetching = false;
+          more = false;
+          browseError = "Could not reach the Internet Archive. Choose a genre or Search to try again.";
+          if (screen == BROWSE) showNote();
+        });
+      }
+    });
+  }
+
+  private void showNote() {
+    if (note == null) return;
+    note.setText(!browseError.isEmpty() ? browseError : fetching ? "Loading…" : results.isEmpty() ? "Nothing found" : "");
+    note.setVisibility(note.getText().length() == 0 ? View.GONE : View.VISIBLE);
+  }
+
+  private TextView chip(LinearLayout strip, String label, boolean selected, View.OnClickListener click) {
+    TextView c = Ui.text(this, label, 14, selected ? Ui.ACCENT : Ui.DIM, true);
+    c.setPadding(dp(12), dp(6), dp(12), dp(6));
+    c.setBackground(Ui.focusable(this, 0, 6));
+    c.setFocusable(true);
+    c.setOnClickListener(click);
+    strip.addView(c);
+    return c;
+  }
+
+  private void browse() {
+    topBar("Classics up to " + Free.cutoff());
+    HorizontalScrollView across = new HorizontalScrollView(this);
+    LinearLayout strip = new LinearLayout(this);
+    strip.setPadding(dp(10), dp(6), dp(10), dp(6));
+    across.addView(strip);
+    page.addView(across);
+    TextView find = chip(strip, words.isEmpty() ? "Search" : "Search: " + words, !words.isEmpty(), v -> askSearch());
+    find.setTag("search");
+    firstFocus = find;
+    for (String g : Free.GENRES)
+      chip(strip, g, g.equals(genre), v -> { genre = g; newSearch(); }).setTag("g:" + g);
+    page.addView(line(-1, dp(1)));
+    scroll = new ScrollView(this);
+    LinearLayout body = new LinearLayout(this);
+    body.setOrientation(LinearLayout.VERTICAL);
+    body.setPadding(dp(9), dp(6), dp(9), dp(12));
+    scroll.addView(body);
+    page.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+    grid = new LinearLayout(this);
+    grid.setOrientation(LinearLayout.VERTICAL);
+    body.addView(grid);
+    note = Ui.text(this, "", 14, Ui.DIM, false);
+    note.setPadding(dp(6), dp(14), 0, 0);
+    body.addView(note);
+    addCards(0);
+    showNote();
+  }
+
+  private void addCards(int from) {
+    for (int i = from; i < results.size(); i++) {
+      Free.Film f = results.get(i);
+      if (i % ACROSS == 0) grid.addView(new LinearLayout(this));
+      LinearLayout card = new LinearLayout(this);
+      card.setOrientation(LinearLayout.VERTICAL);
+      card.setForeground(Ui.ring(this));
+      card.setFocusable(true);
+      card.setTag("b:" + f.id);
+      card.setContentDescription(f.title + " " + f.year);
+      card.addView(picture(f.title, freeArt(f, false), false, 0), new LinearLayout.LayoutParams(-1, dp(120)));
+      TextView name = Ui.text(this, f.title, 11, Ui.INK, false);
+      name.setSingleLine(true);
+      name.setEllipsize(TextUtils.TruncateAt.END);
+      card.addView(name);
+      card.addView(Ui.text(this, String.valueOf(f.year), 10, Ui.DIM, false));
+      int index = i;
+      card.setOnClickListener(v -> openFilm(f, BROWSE));
+      card.setOnFocusChangeListener((v, has) -> { if (has && index >= results.size() - ACROSS * 2) nextResults(); });
+      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(92), -2);
+      lp.setMargins(dp(3), 0, dp(8), dp(10));
+      ((LinearLayout) grid.getChildAt(i / ACROSS)).addView(card, lp);
+    }
+  }
+
+  private void askSearch() {
+    EditText e = new EditText(this);
+    e.setHint("Title");
+    e.setText(words);
+    e.setSingleLine(true);
+    e.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+    AlertDialog d = new AlertDialog.Builder(this).setTitle("Search classics").setView(e)
+        .setPositiveButton("Search", (x, w) -> { words = e.getText().toString().trim(); genre = "All"; newSearch(); })
+        .setNeutralButton("Clear", (x, w) -> { words = ""; newSearch(); })
+        .setNegativeButton("Cancel", null).create();
+    e.setOnEditorActionListener((v, a, ev) -> {
+      if (a != EditorInfo.IME_ACTION_SEARCH) return false;
+      d.dismiss();
+      words = e.getText().toString().trim();
+      genre = "All";
+      newSearch();
+      return true;
+    });
+    d.show();
   }
 
   // ---- A movie's page
@@ -445,12 +634,11 @@ public class MainActivity extends Activity {
     if (rating > 0) facts += "  ·  ★ " + String.format(java.util.Locale.US, "%.1f", rating);
     words.addView(spaced(Ui.text(this, facts, 13, Ui.DIM, false), 4));
     String about = more != null ? more.optString("overview") : meta == null ? "" : meta.optString("overview");
-    if (about.isEmpty() && f != null) about = f.about;
     TextView a = spaced(Ui.text(this, about, 14, Ui.INK, false), 10);
     a.setMaxLines(5);
     a.setEllipsize(TextUtils.TruncateAt.END);
     words.addView(a);
-    if (f != null) words.addView(spaced(Ui.text(this, f.license + "  ·  from the Internet Archive", 12, Ui.ACCENT, false), 10));
+    if (f != null) words.addView(spaced(Ui.text(this, "Released " + f.year + ", public domain in the US  ·  from the Internet Archive", 12, Ui.ACCENT, false), 10));
 
     LinearLayout buttons = new LinearLayout(this);
     buttons.setOrientation(LinearLayout.VERTICAL);
@@ -482,6 +670,7 @@ public class MainActivity extends Activity {
     }
 
     if (meta != null && f == null && more == null) fetch("movie/" + meta.optInt("id"));
+    if (f != null) lookUpFilm(f);
   }
 
   /** Downloads TMDB details once, then redraws. */
@@ -771,8 +960,18 @@ public class MainActivity extends Activity {
   // ---- Artwork from TMDB
 
   private void lookUp() {
+    if (Free.stale(this) && looking.add("classics")) {
+      Engine.IO.execute(() -> {
+        boolean ok = true;
+        try { Free.choose(getApplicationContext()); } catch (Exception e) { ok = false; }
+        boolean got = ok;
+        // After a failure it is tried again the next time the home screen is drawn.
+        Engine.UI.post(() -> { looking.remove("classics"); if (got && !isDestroyed() && screen == HOME) render(); });
+      });
+    }
     String key = Tmdb.key(this);
     if (key.isEmpty()) return;
+    for (Free.Film f : Free.today(this)) lookUpFilm(f);
     for (JSONObject o : History.all(this)) {
       String hash = o.optString("hash");
       if (o.has("meta") || o.has("free") || o.optBoolean("noMatch") || !looking.add(hash)) continue;
@@ -792,19 +991,6 @@ public class MainActivity extends Activity {
         }
       });
     }
-    for (Free.Film f : Free.ALL) {
-      String path = "free/" + f.id;
-      if (Tmdb.cached(this, path) != null || !looking.add(path)) continue;
-      Engine.IO.execute(() -> {
-        try {
-          JSONArray found = Tmdb.search(key, "movie", f.title, f.year);
-          if (found.length() == 0) found = Tmdb.search(key, "movie", f.title, 0);
-          // An empty entry records that there was nothing, so it isn't searched again.
-          Tmdb.keep(getApplicationContext(), path, found.length() == 0 ? new JSONObject() : found.getJSONObject(0));
-          Engine.UI.post(() -> { looking.remove(path); if (!isDestroyed() && screen == HOME) render(); });
-        } catch (Exception ignored) { }
-      });
-    }
     // Episode names for "Continue watching".
     for (Library.Title t : Library.group(History.all(this))) {
       Library.Episode e = t.tv && t.meta != null ? Library.next(t) : null;
@@ -818,6 +1004,20 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) { }
       });
     }
+  }
+
+  private void lookUpFilm(Free.Film f) {
+    String key = Tmdb.key(this), path = "free/" + f.id;
+    if (key.isEmpty() || Tmdb.cached(this, path) != null || !looking.add(path)) return;
+    Engine.IO.execute(() -> {
+      try {
+        Free.lookUp(getApplicationContext(), key, f);
+        Engine.UI.post(() -> {
+          looking.remove(path);
+          if (!isDestroyed() && (screen == HOME || (screen == DETAILS && film == f))) render();
+        });
+      } catch (Exception ignored) { }
+    });
   }
 
   private void setMatch(String hash, JSONObject meta) {
@@ -841,6 +1041,7 @@ public class MainActivity extends Activity {
     }
     Tmdb.forget(this);
     looking.clear();
+    results.clear();
     badKeyShown = false;
     toast("Refreshing artwork…");
     go(HOME);

@@ -10,8 +10,8 @@ android {
     applicationId 'app.torrenttv'
     minSdk 26
     targetSdk 34
-    versionCode((findProperty('buildNumber') ?: '12') as Integer)
-    versionName '0.5'
+    versionCode((findProperty('buildNumber') ?: '13') as Integer)
+    versionName '0.6'
   }
   signingConfigs {
     if (keyFile) {
