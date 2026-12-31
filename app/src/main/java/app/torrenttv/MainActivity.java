@@ -69,6 +69,7 @@ public class MainActivity extends Activity {
     root.addView(loading);
     setContentView(root);
     render();
+    ForSitch.save(this);
     if (state == null) handle(getIntent());
   }
 
